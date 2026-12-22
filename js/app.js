@@ -1022,6 +1022,108 @@ function renderLinkPanel(condition) {
   });
 }
 
+// ---- 依主診斷自動建立病症（匯入頁）----
+// 把「尚未歸屬病症」且有主診斷的紀錄，依簡化後的常用語分組；
+// 出現次數達門檻的組別才列出，可勾選後一次建立病症並掛入紀錄。
+let acGroups = [];
+const acSelected = new Set();
+
+// 找已存在的同人病症：名稱完全相同優先；其次名稱互相包含（例如病症「高血脂、高血壓」可接住「高血壓」）。
+function findExistingConditionForLabel(person, label) {
+  const mine = allConditions.filter(c => c.person === person);
+  const exact = mine.find(c => c.name === label);
+  if (exact) return exact;
+  if (label.length < 2) return null;
+  return mine.find(c => c.name.length >= 2 && (c.name.includes(label) || label.includes(c.name))) || null;
+}
+
+function analyzeAutoConditions() {
+  const person = $("#ac-person").value;
+  const minCount = Math.max(1, Number($("#ac-min").value) || 2);
+  const buckets = new Map();
+  allRecords.forEach(r => {
+    if ((r.person || "other") !== person || r.conditionId) return;
+    const diag = r.meta && r.meta.mainDiagnosis;
+    if (!diag) return;
+    const label = simplifyDiagnosis(diag);
+    if (!label) return;
+    if (!buckets.has(label)) buckets.set(label, []);
+    buckets.get(label).push(r);
+  });
+  acGroups = [...buckets.entries()]
+    .filter(([, recs]) => recs.length >= minCount)
+    .map(([label, recs]) => {
+      const dates = recs.map(r => r.date).sort();
+      return { label, records: recs, first: dates[0], last: dates[dates.length - 1], existing: findExistingConditionForLabel(person, label) };
+    })
+    .sort((a, b) => b.records.length - a.records.length);
+  acSelected.clear();
+  acGroups.forEach(g => acSelected.add(g.label));
+  const skipped = [...buckets.values()].filter(recs => recs.length < minCount).length;
+  const noDiag = allRecords.filter(r => (r.person || "other") === person && !r.conditionId && !(r.meta && r.meta.mainDiagnosis)).length;
+  $("#ac-result").style.display = "block";
+  $("#ac-desc").textContent = acGroups.length
+    ? `找到 ${acGroups.length} 組可建立的病症（未歸屬且有主診斷的紀錄）。另有 ${skipped} 組出現次數不足、${noDiag} 筆沒有主診斷（例如檢驗、影像），維持留在時間軸。`
+    : `沒有符合條件的分組。出現次數不足的有 ${skipped} 組、沒有主診斷的有 ${noDiag} 筆；可以把「至少出現」調成 1 次再分析。`;
+  renderAutoConditionList();
+}
+
+function renderAutoConditionList() {
+  $("#ac-list").innerHTML = acGroups.length ? acGroups.map(g => `
+    <label class="conv-row">
+      <input type="checkbox" class="ac-check" data-label="${escapeHtml(g.label)}" ${acSelected.has(g.label) ? "checked" : ""}/>
+      <div class="conv-main">
+        <div class="conv-title">${escapeHtml(g.label)}</div>
+        <div class="conv-meta">${g.records.length} 筆 ｜ ${g.first}${g.first === g.last ? "" : " ～ " + g.last} ｜ ${g.existing ? `將掛入既有病症「${escapeHtml(g.existing.name)}」` : "將新建病症"}</div>
+      </div>
+    </label>`).join("") : `<div class="conv-empty">沒有符合的分組</div>`;
+  $("#ac-list").querySelectorAll(".ac-check").forEach(cb => cb.addEventListener("change", () => {
+    if (cb.checked) acSelected.add(cb.dataset.label); else acSelected.delete(cb.dataset.label);
+  }));
+}
+
+$("#ac-analyze-btn").addEventListener("click", analyzeAutoConditions);
+$("#ac-all-btn").addEventListener("click", () => {
+  const allOn = acGroups.every(g => acSelected.has(g.label));
+  acGroups.forEach(g => { if (allOn) acSelected.delete(g.label); else acSelected.add(g.label); });
+  renderAutoConditionList();
+});
+
+$("#ac-create-btn").addEventListener("click", async () => {
+  const person = $("#ac-person").value;
+  const chosen = acGroups.filter(g => acSelected.has(g.label));
+  if (!chosen.length) { toast("請先勾選要建立的病症"); return; }
+  const btn = $("#ac-create-btn");
+  btn.disabled = true;
+  let created = 0, linked = 0, failed = 0;
+  for (const g of chosen) {
+    try {
+      let condId = g.existing ? g.existing.id : null;
+      if (!condId) {
+        const { text: safeName } = redact(g.label);
+        const newDoc = await addDoc(collection(db, appConfig.conditionsCollection), {
+          name: safeName, person, status: "tracking", summary: "",
+          createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+        condId = newDoc.id;
+        created++;
+      } else {
+        await updateDoc(doc(db, appConfig.conditionsCollection, condId), { updatedAt: serverTimestamp() });
+      }
+      await Promise.all(g.records.map(r => updateDoc(doc(db, appConfig.recordsCollection, r.id), { conditionId: condId })));
+      linked += g.records.length;
+    } catch (err) {
+      console.error(err);
+      failed++;
+    }
+  }
+  btn.disabled = false;
+  toast(`已建立 ${created} 個病症，掛入 ${linked} 筆紀錄${failed ? `；${failed} 組失敗，請重試` : ""}`);
+  $("#ac-result").style.display = "none";
+  acGroups = [];
+  acSelected.clear();
+});
+
 // ---- 病症 person 切換 + 新增按鈕 ----
 $$("#condition-person-toggle button").forEach(b => b.addEventListener("click", () => {
   $$("#condition-person-toggle button").forEach(x => x.classList.remove("active"));
