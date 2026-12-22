@@ -946,6 +946,22 @@ function renderConditionDetailView(id) {
     <div class="condition-section-title">相關病程時間軸（共 ${linkedRecords.length} 筆）</div>
     <div id="condition-linked-records">${linkedRecords.length ? "" : `<div class="empty-state" style="padding:24px;"><p>還沒有連結任何紀錄，可以「＋新增紀錄」或在下方把既有紀錄掛進來</p></div>`}</div>
 
+    ${linkedRecords.length ? `
+    <details class="link-panel" id="move-panel" style="margin-bottom:18px;">
+      <summary style="cursor:pointer; font-weight:800; font-size:14px;">🔀 整理歸屬：把紀錄移到其他病症／合併病症</summary>
+      <div class="field-hint" style="margin:8px 0;">勾選要移動的紀錄（全選就等於把整個病症合併過去），選好目標病症後按「移動」。</div>
+      <div id="move-record-list"></div>
+      <div style="margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <button class="secondary" id="move-all-btn" type="button">全選 / 全不選</button>
+        <span class="field-hint" style="margin:0;">移到</span>
+        <select id="move-target"></select>
+        <button class="primary" id="move-btn" type="button">移動</button>
+      </div>
+      <label class="field-hint" style="margin-top:8px; display:flex; gap:6px; align-items:center;">
+        <input type="checkbox" id="move-delete-empty" checked /> 移完後若此病症已沒有任何紀錄，一併刪除此病症
+      </label>
+    </details>` : ""}
+
     <div class="condition-section-title">掛入既有紀錄</div>
     <div class="link-panel">
       <input type="text" class="link-panel-search" id="link-search-input" placeholder="搜尋尚未歸屬病症的紀錄…" />
@@ -969,6 +985,61 @@ function renderConditionDetailView(id) {
   $("#condition-add-record-btn").addEventListener("click", () => openAddModal(id));
 
   renderLinkPanel(c);
+  if (linkedRecords.length) renderMovePanel(c, linkedRecords);
+}
+
+// ---- 整理歸屬面板：批次把紀錄移到其他病症（或解除歸屬）；全選即為合併病症 ----
+function renderMovePanel(condition, linkedRecords) {
+  const listEl = $("#move-record-list");
+  const targetEl = $("#move-target");
+  const others = allConditions.filter(c => c.person === condition.person && c.id !== condition.id);
+  targetEl.innerHTML = others.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("")
+    + `<option value="__none__">（解除歸屬，回到未歸屬）</option>`;
+  listEl.innerHTML = linkedRecords.map(r => `
+    <div class="link-record-row">
+      <input type="checkbox" class="move-record-check" data-id="${r.id}" />
+      <span class="lr-title">${escapeHtml(r.title || "")}</span>
+      <span class="lr-date">${r.date}</span>
+    </div>`).join("");
+
+  $("#move-all-btn").addEventListener("click", () => {
+    const boxes = [...listEl.querySelectorAll(".move-record-check")];
+    const allOn = boxes.every(b => b.checked);
+    boxes.forEach(b => { b.checked = !allOn; });
+  });
+
+  $("#move-btn").addEventListener("click", async () => {
+    const ids = [...listEl.querySelectorAll(".move-record-check:checked")].map(b => b.dataset.id);
+    if (!ids.length) { toast("請先勾選要移動的紀錄"); return; }
+    const targetId = targetEl.value;
+    const toNone = targetId === "__none__";
+    const target = toNone ? null : allConditions.find(c => c.id === targetId);
+    if (!toNone && !target) { toast("找不到目標病症"); return; }
+    const targetLabel = toNone ? "未歸屬" : `「${target.name}」`;
+    const willEmpty = ids.length === linkedRecords.length;
+    const delEmpty = $("#move-delete-empty").checked && willEmpty;
+    const msg = `確定將 ${ids.length} 筆紀錄從「${condition.name}」移到${targetLabel}嗎？` + (delEmpty ? `\n\n移完後「${condition.name}」將沒有紀錄，並會一併刪除。` : "");
+    if (!confirm(msg)) return;
+    $("#move-btn").disabled = true;
+    try {
+      await Promise.all(ids.map(rid => updateDoc(doc(db, appConfig.recordsCollection, rid), { conditionId: toNone ? null : targetId })));
+      if (!toNone) await updateDoc(doc(db, appConfig.conditionsCollection, targetId), { updatedAt: serverTimestamp() });
+      if (delEmpty) {
+        await deleteDoc(doc(db, appConfig.conditionsCollection, condition.id));
+        selectedConditionId = null;
+        selectedConditionDate = null;
+        toast(`已移動 ${ids.length} 筆到${targetLabel}，並刪除「${condition.name}」`);
+        renderConditionPage();
+      } else {
+        await updateDoc(doc(db, appConfig.conditionsCollection, condition.id), { updatedAt: serverTimestamp() });
+        toast(`已移動 ${ids.length} 筆到${targetLabel}`);
+      }
+    } catch (err) {
+      console.error(err);
+      toast("移動失敗，請稍後再試");
+    }
+    $("#move-btn") && ($("#move-btn").disabled = false);
+  });
 }
 
 // ---- 掛入既有紀錄面板 ----
